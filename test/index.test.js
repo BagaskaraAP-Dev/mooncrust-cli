@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { parseArgs, describeError, handleLine } = require('../index.js');
+const {
+  parseArgs, describeError, handleLine, resolveTarget,
+  looksBinary, hexHead, extractStrings, buildReconContent
+} = require('../index.js');
 
 function networkError(code) {
   return Object.assign(new Error('fetch failed'), { cause: { code } });
@@ -18,7 +21,88 @@ function silenced(fn) {
 }
 
 test('parseArgs: tanpa argumen berarti mode interaktif', () => {
-  assert.deepStrictEqual(parseArgs([]), { file: null, help: false, version: false, prompt: '' });
+  assert.deepStrictEqual(parseArgs([]), {
+    file: null, help: false, version: false, ctf: false, model: null, url: null, local: false, prompt: ''
+  });
+});
+
+test('parseArgs: --ctf, --model, --url, --local', () => {
+  assert.strictEqual(parseArgs(['-c']).ctf, true);
+  assert.strictEqual(parseArgs(['--ctf']).ctf, true);
+  assert.strictEqual(parseArgs(['-m', 'mc-pro']).model, 'mc-pro');
+  assert.strictEqual(parseArgs(['--model=mc-expert']).model, 'mc-expert');
+  assert.strictEqual(parseArgs(['--url', 'http://x/api/chat']).url, 'http://x/api/chat');
+  assert.strictEqual(parseArgs(['--local']).local, true);
+});
+
+test('parseArgs: --model dan --url tanpa nilai menghasilkan error', () => {
+  assert.throws(() => parseArgs(['--model']), /membutuhkan nama model/);
+  assert.throws(() => parseArgs(['--url']), /membutuhkan URL/);
+});
+
+test('resolveTarget: default ke mc-hybrid di produksi', () => {
+  const t = resolveTarget(parseArgs([]), {});
+  assert.strictEqual(t.url, 'https://mooncrust.my.id/api/chat');
+  assert.strictEqual(t.model, 'mc-hybrid');
+});
+
+test('resolveTarget: --ctf memaksa mc-hybrid, --local dan --url mengubah endpoint', () => {
+  assert.strictEqual(resolveTarget(parseArgs(['--ctf']), {}).model, 'mc-hybrid');
+  assert.strictEqual(resolveTarget(parseArgs(['--local']), {}).url, 'http://localhost:3000/api/chat');
+  assert.strictEqual(resolveTarget(parseArgs(['--url', 'http://x/api/chat']), {}).url, 'http://x/api/chat');
+  assert.strictEqual(resolveTarget(parseArgs(['-m', 'mc-pro']), {}).model, 'mc-pro');
+});
+
+test('resolveTarget: variabel lingkungan dipakai kalau tidak ada flag', () => {
+  const t = resolveTarget(parseArgs([]), { MOONCRUST_URL: 'http://env/api/chat', MOONCRUST_MODEL: 'mc-expert' });
+  assert.strictEqual(t.url, 'http://env/api/chat');
+  assert.strictEqual(t.model, 'mc-expert');
+});
+
+test('looksBinary: teks biasa bukan biner, byte NUL berarti biner', () => {
+  assert.strictEqual(looksBinary(Buffer.from('halo dunia\n')), false);
+  assert.strictEqual(looksBinary(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01])), true);
+  assert.strictEqual(looksBinary(Buffer.alloc(0)), false);
+});
+
+test('extractStrings: mengambil deret tercetak sepanjang minimal', () => {
+  const buf = Buffer.from([0x00, 0x66, 0x6c, 0x61, 0x67, 0x00, 0x41, 0x42]); // "flag" lalu "AB"
+  assert.deepStrictEqual(extractStrings(buf, { min: 4 }), ['flag']);
+  assert.ok(extractStrings(buf, { min: 2 }).includes('AB'));
+});
+
+test('hexHead: memuat offset, hex, dan kolom ASCII', () => {
+  const out = hexHead(Buffer.from('ELF'), 16);
+  assert.match(out, /00000000/);
+  assert.match(out, /45 4c 46/);
+  assert.match(out, /ELF/);
+});
+
+test('buildReconContent: biner -> hex + strings; tool luar disisipkan kalau ada', () => {
+  const buf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x66, 0x6c, 0x61, 0x67, 0x7b, 0x78, 0x7d]);
+  const out = buildReconContent('Analisa ini', '/tmp/soal.bin', {
+    statFn: () => ({ size: buf.length }),
+    readFn: () => buf,
+    runFn: (cmd) => (cmd === 'file' ? 'ELF 64-bit LSB executable' : null)
+  });
+  assert.match(out, /Analisa ini/);
+  assert.match(out, /Berkas: soal\.bin/);
+  assert.match(out, /Tipe \(file\): ELF 64-bit/);
+  assert.match(out, /Hex awal:/);
+  assert.match(out, /Strings/);
+  assert.ok(!/exiftool:/.test(out), 'tool yang tidak ada tidak boleh muncul');
+});
+
+test('buildReconContent: file teks -> kirim isinya, bukan hex', () => {
+  const buf = Buffer.from('print("halo")\n');
+  const out = buildReconContent('Jelaskan', '/tmp/a.py', {
+    statFn: () => ({ size: buf.length }),
+    readFn: () => buf,
+    runFn: () => null
+  });
+  assert.match(out, /Isi:/);
+  assert.match(out, /print\("halo"\)/);
+  assert.ok(!/Hex awal:/.test(out));
 });
 
 test('parseArgs: beberapa argumen digabung menjadi satu pesan', () => {
